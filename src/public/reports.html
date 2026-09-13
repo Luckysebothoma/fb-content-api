@@ -1,0 +1,33 @@
+<!doctype html><html><head><meta charset="utf-8"><title>FB Content Intel — Reports</title>
+<style>body{font-family:system-ui,Arial;margin:2rem;max-width:1000px}
+table{border-collapse:collapse;width:100%;font-size:.85rem;margin-bottom:1.5rem}
+td,th{border:1px solid #ddd;padding:6px}</style></head><body>
+<h1>Reports</h1>
+<label>Period:
+  <select id="period" onchange="load()">
+    <option value="daily">Daily</option><option value="weekly">Weekly</option>
+    <option value="monthly">Monthly</option><option value="custom">Custom</option>
+  </select>
+</label>
+<div id="summary"></div>
+<h2>Top 5</h2>
+<table id="top5"><thead><tr><th>Post</th><th>Interactions</th><th>Permalink</th></tr></thead><tbody></tbody></table>
+<h2>Worst 5</h2>
+<table id="worst5"><thead><tr><th>Post</th><th>Interactions</th><th>Permalink</th></tr></thead><tbody></tbody></table>
+<script>
+async function load(){
+  const t = await (await fetch('/v1/reports/top5')).json();
+  const w = await (await fetch('/v1/reports/worst5')).json();
+  const fill = (id, rows) => {
+    const tb = document.querySelector('#'+id+' tbody'); tb.innerHTML='';
+    rows.rows.forEach(r=>{
+      tb.innerHTML += `<tr><td>${(r.title||r.post_id)}</td><td>${r.interactions||0}</td>
+      <td><a href="${r.permalink}" target="_blank">${r.title||'view'}</a></td></tr>`;
+    });
+  };
+  fill('top5', t); fill('worst5', w);
+  document.getElementById('summary').textContent = `Top metric: ${t.metric} | ${t.rows.length} top / ${w.rows.length} worst rows loaded.`;
+}
+load();
+</script>
+</body></html>

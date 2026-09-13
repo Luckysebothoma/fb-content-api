@@ -1,0 +1,176 @@
+<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FB Content Intel — Ingest</title>
+<style>
+:root{color-scheme:light}
+*{box-sizing:border-box}
+body{font-family:system-ui,Arial;margin:1rem;max-width:1100px;margin-inline:auto;padding-bottom:220px}
+h1,h2{font-size:1.1rem}
+.table-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch;margin-bottom:1.5rem}
+table{border-collapse:collapse;width:100%;font-size:.85rem;min-width:480px}
+td,th{border:1px solid #ddd;padding:6px;text-align:left}
+button{padding:.5rem .9rem;cursor:pointer}
+button:disabled{opacity:.5;cursor:not-allowed}
+input[type=text]{padding:.4rem}
+.upload-row{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap;margin-bottom:.4rem}
+#uploadStatus{font-size:.85rem;min-height:1.2em}
+#uploadStatus.busy{color:#a15c00}
+#uploadStatus.ok{color:#15803d}
+#uploadStatus.err{color:#b91c1c}
+#chatBox{position:fixed;right:1rem;bottom:1rem;left:1rem;max-width:380px;margin-left:auto;
+border:1px solid #ccc;background:#fff;box-shadow:0 4px 16px rgba(0,0,0,.15);border-radius:8px;padding:.75rem}
+#chatLog{height:200px;overflow:auto;border:1px solid #eee;padding:.5rem;font-size:.8rem;margin-bottom:.5rem}
+.chat-row{display:flex;gap:.4rem}
+.chat-row input{flex:1;min-width:0}
+.status{font-size:.8rem;color:#666}
+@media (max-width:480px){#chatBox{right:.5rem;left:.5rem;bottom:.5rem}}
+</style></head><body>
+
+<h1>CSV Intake</h1>
+<div class="upload-row">
+  <input type="file" id="csvFile" accept=".csv">
+  <button id="uploadBtn" onclick="uploadCsv()">Upload</button>
+</div>
+<div id="uploadStatus"></div>
+<pre id="uploadResult"></pre>
+
+<h2>Recent Imports</h2>
+<div class="table-wrap"><table id="historyTable">
+  <thead><tr><th>File</th><th>Rows</th><th>Inserted</th><th>Updated</th><th>Skipped</th><th>At</th></tr></thead>
+  <tbody></tbody>
+</table></div>
+<div id="historyStatus" class="status"></div>
+
+<h2>Posts (select rows to add as chat context)</h2>
+<div class="table-wrap"><table id="postsTable">
+  <thead><tr><th></th><th>Post ID</th><th>Title</th><th>Interactions</th><th>Permalink</th></tr></thead>
+  <tbody></tbody>
+</table></div>
+<div id="postsStatus" class="status"></div>
+
+<div id="chatBox">
+  <strong>Ask the AI (Stack 5)</strong>
+  <div id="chatLog"></div>
+  <div class="chat-row">
+    <input id="chatInput" placeholder="Ask about selected posts...">
+    <button onclick="sendChat()">Send</button>
+  </div>
+  <div id="selectedCount" class="status" style="margin-top:.25rem">0 post(s) selected as context</div>
+</div>
+
+<script>
+const selected = new Set();
+
+async function safeJson(resp){
+  const text = await resp.text();
+  try { return JSON.parse(text); } catch { return { error: text || ('HTTP ' + resp.status) }; }
+}
+
+function setUploadStatus(text, cls){
+  const el = document.getElementById('uploadStatus');
+  el.textContent = text;
+  el.className = cls || '';
+}
+
+async function uploadCsv(){
+  const fileInput = document.getElementById('csvFile');
+  const btn = document.getElementById('uploadBtn');
+  const f = fileInput.files[0];
+  if(!f){ setUploadStatus('Choose a CSV file first.', 'err'); return; }
+
+  btn.disabled = true;
+  fileInput.disabled = true;
+  setUploadStatus(`Uploading ${f.name} (${(f.size/1024).toFixed(1)} KB)...`, 'busy');
+  document.getElementById('uploadResult').textContent = '';
+
+  const fd = new FormData(); fd.append('file', f);
+  const startedAt = performance.now();
+  try{
+    const r = await fetch('/v1/ingest/csv', { method:'POST', body: fd });
+    const data = await safeJson(r);
+    const ms = Math.round(performance.now() - startedAt);
+    if (!r.ok || data.error) {
+      setUploadStatus(`Upload failed after ${ms}ms (HTTP ${r.status}).`, 'err');
+    } else {
+      setUploadStatus(
+        `Done in ${ms}ms — inserted ${data.inserted ?? 0}, updated ${data.updated ?? 0}, skipped ${data.skipped ?? 0}.`,
+        'ok'
+      );
+    }
+    document.getElementById('uploadResult').textContent = JSON.stringify(data, null, 2);
+    loadHistory(); loadPosts();
+  }catch(e){
+    setUploadStatus('Upload failed: ' + e.message + ' (is the API reachable?)', 'err');
+  }finally{
+    btn.disabled = false;
+    fileInput.disabled = false;
+  }
+}
+
+async function loadHistory(){
+  const status = document.getElementById('historyStatus');
+  status.textContent = 'Loading...';
+  try{
+    const r = await fetch('/v1/ingest/history');
+    const data = await safeJson(r);
+    const tb = document.querySelector('#historyTable tbody'); tb.innerHTML='';
+    const rows = data.rows || [];
+    rows.forEach(row=>{
+      tb.innerHTML += `<tr><td>${row.filename}</td><td>${row.row_count ?? ''}</td>
+        <td>${row.inserted_count ?? ''}</td><td>${row.updated_count ?? ''}</td>
+        <td>${row.skipped_count ?? ''}</td><td>${row.imported_at || ''}</td></tr>`;
+    });
+    status.textContent = rows.length ? '' : 'No imports yet.';
+  }catch(e){ status.textContent = 'Could not load history: ' + e.message; }
+}
+
+async function loadPosts(){
+  const status = document.getElementById('postsStatus');
+  status.textContent = 'Loading...';
+  try{
+    const r = await fetch('/v1/posts?limit=50&sortBy=publish_time&sortDir=desc');
+    const data = await safeJson(r);
+    const tb = document.querySelector('#postsTable tbody'); tb.innerHTML='';
+    const rows = data.posts || [];
+    rows.forEach(p=>{
+      const id = p.post_id;
+      const link = p.permalink ? `<a href="${p.permalink}" target="_blank" rel="noopener">open</a>` : '—';
+      tb.innerHTML += `<tr>
+        <td><input type="checkbox" onchange="toggleSel('${id}',this.checked)"></td>
+        <td>${id}</td><td>${(p.title||'').slice(0,60)}</td><td>${p.interactions ?? 0}</td>
+        <td>${link}</td></tr>`;
+    });
+    status.textContent = rows.length ? '' : 'No posts ingested yet.';
+  }catch(e){ status.textContent = 'Could not load posts: ' + e.message; }
+}
+
+function toggleSel(id, checked){
+  if(checked) selected.add(id); else selected.delete(id);
+  document.getElementById('selectedCount').textContent = selected.size + ' post(s) selected as context';
+}
+
+async function sendChat(){
+  const input = document.getElementById('chatInput');
+  const message = input.value.trim(); if(!message) return;
+  const log = document.getElementById('chatLog');
+  log.innerHTML += `<div><b>You:</b> ${message}</div>`;
+  input.value='';
+  try{
+    const r = await fetch('/v1/chat', { method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ message, postIds: Array.from(selected) }) });
+    const data = await safeJson(r);
+    const replyText = (data.reply && (data.reply.reply || data.reply.message)) || data.error || JSON.stringify(data.reply || data);
+    log.innerHTML += `<div><b>AI:</b> ${replyText}</div>`;
+  }catch(e){
+    log.innerHTML += `<div><b>AI:</b> error — ${e.message}</div>`;
+  }
+  log.scrollTop = log.scrollHeight;
+}
+
+document.getElementById('chatInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') sendChat();
+});
+
+loadHistory(); loadPosts();
+</script>
+</body></html>

@@ -1,0 +1,20 @@
+version: "3.8"
+
+services:
+  api:
+    build: .
+    env_file: .env
+    environment:
+      PGHOST: postgres
+      REDIS_URL: redis://db_redis-public:6379
+    ports:
+      - "4500:4500"
+    networks:
+      - databases
+
+
+networks:
+  databases:
+    external: true
+volumes:
+  pgdata:
