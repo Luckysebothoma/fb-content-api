@@ -1,3 +1,6 @@
+// PATCH-MARK:phase2-analytics:v1
+'use strict';
+
 const { query } = require('../db/pool');
 
 const METRIC_COLUMNS = new Set([
@@ -7,10 +10,18 @@ const METRIC_COLUMNS = new Set([
   'engagement_rate', 'view_to_impression_ratio', 'save_rate', 'duration_sec',
 ]);
 
+/**
+ * Central allowlist gate for any metric name that will be interpolated
+ * into a SQL identifier position (ORDER BY / column list). Every call site
+ * in this file — and enhance.js's batch route — must call this before
+ * touching the metric string. Throws a 400 error the route layer forwards
+ * straight to the error handler.
+ */
 function assertMetric(name) {
   if (!METRIC_COLUMNS.has(name)) {
     const err = new Error(`Unknown metric "${name}". Valid metrics: ${[...METRIC_COLUMNS].join(', ')}`);
     err.status = 400;
+    err.code = 'INVALID_METRIC';
     throw err;
   }
 }
@@ -49,7 +60,7 @@ async function summaryForRange(startDate, endDate) {
   );
 
   const topByViews = await query(
-    `SELECT post_id, title, post_type, publish_time, views, viewers, interactions, engagement_rate
+    `SELECT post_id, title, post_type, permalink, publish_time, views, viewers, interactions, engagement_rate
      FROM posts
      WHERE publish_date BETWEEN $1 AND $2
      ORDER BY views DESC NULLS LAST
@@ -58,7 +69,7 @@ async function summaryForRange(startDate, endDate) {
   );
 
   const lowByViews = await query(
-    `SELECT post_id, title, post_type, publish_time, views, viewers, interactions, engagement_rate
+    `SELECT post_id, title, post_type, permalink, publish_time, views, viewers, interactions, engagement_rate
      FROM posts
      WHERE publish_date BETWEEN $1 AND $2
      ORDER BY views ASC NULLS FIRST
@@ -83,7 +94,7 @@ async function topPerformers(metric, limit = 10, { postType, since } = {}) {
   if (since) { params.push(since); where += ` AND publish_date >= $${params.length}`; }
 
   const res = await query(
-    `SELECT post_id, title, post_type, publish_time, ${metric} AS metric_value,
+    `SELECT post_id, title, post_type, permalink, publish_time, ${metric} AS metric_value,
             views, viewers, interactions, reactions, comments, shares, saves,
             approximate_earnings_usd, stars_usd
      FROM posts
@@ -103,7 +114,7 @@ async function lowPerformers(metric, limit = 10, { postType, since } = {}) {
   if (since) { params.push(since); where += ` AND publish_date >= $${params.length}`; }
 
   const res = await query(
-    `SELECT post_id, title, post_type, publish_time, ${metric} AS metric_value,
+    `SELECT post_id, title, post_type, permalink, publish_time, ${metric} AS metric_value,
             views, viewers, interactions, reactions, comments, shares, saves
      FROM posts
      ${where}
@@ -117,7 +128,7 @@ async function lowPerformers(metric, limit = 10, { postType, since } = {}) {
 /** Posts that earned anything — the "microscope" view on monetized content. */
 async function starContent({ limit = 25 } = {}) {
   const res = await query(
-    `SELECT post_id, title, post_type, publish_time, views, viewers, interactions,
+    `SELECT post_id, title, post_type, permalink, publish_time, views, viewers, interactions,
             reactions, comments, shares, saves, approximate_earnings_usd, stars_usd,
             engagement_rate
      FROM posts
@@ -199,6 +210,7 @@ async function timeSeries(metric, { since, until } = {}) {
 
 module.exports = {
   METRIC_COLUMNS,
+  assertMetric,
   summaryForRange,
   topPerformers,
   lowPerformers,
@@ -207,3 +219,4 @@ module.exports = {
   postingWindowAnalysis,
   timeSeries,
 };
+

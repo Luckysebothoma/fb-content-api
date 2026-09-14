@@ -124,3 +124,147 @@ See `src/db/schema.sql`:
   `src/services/aiGateway.js` — the rest of the API only calls
   `requestEnhancement(post)`.
 # fb-content-api
+
+<!-- PATCH-MARK:phase2-readme:v1 -->
+## Phase 2 patch notes (applied by patch-fb-content-api.sh)
+
+This section documents what changed when `patch-fb-content-api.sh` was run
+against this repository, and corrects a couple of claims from the original
+README.
+
+### Corrected: this repo's `docker-compose.yml` does NOT run its own Postgres/Redis
+
+`docker-compose.yml` and `docker-stack.yml` both join an **external**
+`databases` network and point `PGHOST`/`REDIS_URL` at containers that must
+already be running on that network (this deployment: `hp-server`, external
+Postgres/Redis, image pushed to `192.168.0.140:5000`). Running
+`docker compose up` here does **not** provision a database for you — it
+only starts the API container, which will retry connecting to Postgres
+(`ensureSchema`'s built-in backoff) until the external DB is reachable.
+
+`docker compose` (this repo's single-container `api` service against an
+external network) and `docker stack deploy` (`docker-stack.yml`, Swarm
+mode with `deploy:`/replica/restart-policy semantics) are two different
+deployment paths for the same image — use compose for local iteration
+against the shared `databases` network, and Swarm for the `hp-server`
+production deployment (`fb-content-intel_api`).
+
+### Startup order (race condition fixed)
+
+Boot now proceeds strictly: config → logger → **verify Postgres/schema**
+→ start HTTP server → register cron jobs → start inbox watcher → ready.
+The inbox watcher will not start at all if schema verification fails
+after its retry budget (`SCHEMA_RETRY_MS` / `SCHEMA_MAX_ATTEMPTS`) —
+`/ready` will report `503 { status: "not_ready", schema: false }` in that
+case, `/health` still reports `200 ok` (the process itself is alive).
+
+### Structured logging
+
+`src/services/logger.js` — JSON lines in production
+(`NODE_ENV=production`), readable single-line output otherwise. Controlled
+by `LOG_LEVEL` (`debug|info|warn|error`, default `info`). Every log line
+includes `service`, `env`, `pid`, `event`, and a `requestId` where
+applicable. Secrets (passwords, tokens, connection strings, auth headers)
+are redacted automatically — see `REDACT_KEYS` in that file. Stable event
+names used throughout (`application_start`, `schema_initialization_*`,
+`http_request`, `csv_ingestion_*`, `scheduled_job_*`, etc.) are designed to
+be consumed by Docker logs, Loki, ELK, or Fluent Bit without extra parsing.
+
+### Request correlation
+
+Every request gets an `X-Request-ID` (reused from an incoming
+`X-Request-ID` header if present and well-formed, otherwise generated).
+It's included in the response header and in every log line for that
+request, and in every JSON error body under `error.requestId`.
+
+### CSV ingestion: file-level dedup (in addition to Post-ID upsert)
+
+Post ID upsert (unconditional — a post's metrics always refresh on
+re-ingest) is unchanged. New: before parsing, the exact CSV text's SHA-256
+is checked against the `processed_files` table (see `schema_dedup.sql`).
+An identical file that already ingested successfully is skipped by
+default. Pass `?force=true` on `POST /v1/ingest/csv`, `POST
+/v1/ingest/csv-raw`, or set `{ force: true }` when calling `ingestCsvFile`
+from the inbox watcher, to re-run it anyway. `GET /v1/ingest/files` lists
+the dedup ledger (filename, hash, status, timestamp).
+
+### Inbox watcher hardening
+
+`src/jobs/inboxWatcher.js` now: only starts once schema is verified;
+ignores dotfiles/`.tmp`/`.part`/`.crdownload`; skips (and retries next
+tick) zero-byte or still-being-written files via a stability check
+(`INBOX_STABLE_CHECKS` reads, `INBOX_STABLE_DELAY_MS` apart, default 2 ×
+1000ms); guards against re-processing a file that's still mid-ingestion
+from a previous tick; and calls the actual `ingestCsvFile()` export from
+`csvIngest.js` (previously `ingestCsvFile` didn't exist, so every inbox
+file failed and landed in `failed/` with `TypeError: ingestCsvFile is not
+a function`).
+
+### Security: SQL injection fix
+
+`POST /v1/enhance/batch/low-performers?metric=` used to interpolate the
+`metric` query param directly into `ORDER BY ${metric}` with no
+validation. It now calls `assertMetric()` (the same allowlist
+`analytics.js` already used for `top`/`low`/`correlation`/`timeseries`),
+returning `400 { error: { code: "INVALID_METRIC" } }` for anything not in
+the fixed metric column list.
+
+### Health vs. readiness vs. version
+
+- `GET /health` — process liveness only, always `200` if the process is up. Never checks Postgres/Redis.
+- `GET /ready` — `200` only if Postgres is reachable **and** schema init succeeded; `503` otherwise, with a reason.
+- `GET /version` — `{ service, version, nodeEnv }`. `version` comes from `APP_VERSION` / `BUILD_VERSION` / `GIT_COMMIT` (first one set), falling back to `"unknown"`. The Docker build sets `APP_VERSION`/`GIT_COMMIT` build args automatically when built via the patch script's `--deploy` path.
+
+If a health/ready check ever returns HTML instead of JSON in production,
+that is **not** a bug in this API's route definitions — it means traffic
+is hitting the wrong container/port/proxy target. `scripts/smoke-test.sh`
+now detects this pattern explicitly and prints `WRONG SERVICE / STALE
+IMAGE / PROXY MISMATCH SUSPECTED` along with the offending page's
+`<title>`.
+
+### Timezone correctness for `publish_date`
+
+`parsePublishTime()` now anchors the exported `MM/DD/YYYY HH:mm` value
+with `Date.UTC(...)` instead of the local `Date` constructor, and
+`publish_date`/`publish_dow`/`publish_hour` are derived from the same
+UTC-anchored value using `getUTC*()` accessors. This makes those fields
+100% independent of the server process's `TZ` environment variable — they
+always match the calendar date/time exactly as exported, whether the
+container's `TZ` is unset (UTC default) or explicitly set to
+`Africa/Johannesburg` (as `CRON_TZ` implies the Page's timezone is). See
+the comment in `src/services/csvIngest.js` for the full rationale. If this
+API was ever previously run with `TZ=Africa/Johannesburg` (or any non-UTC
+value) set on the container, re-ingest affected exports with `?force=true`
+to correct historical `publish_date` values — this patch does not rewrite
+existing rows automatically.
+
+### Docker image
+
+Non-root (`app`, uid 1000) via `docker-entrypoint.sh`, which fixes
+ownership of the mounted `/app/inbox` volume as root before dropping
+privileges (a named volume is root-owned by default; a static
+Dockerfile `USER` alone can't write to it). `npm ci` for deterministic
+installs. A `HEALTHCHECK` hits `/health` directly via Node (no extra
+curl/wget dependency). `APP_VERSION`/`GIT_COMMIT` build args are surfaced
+through `/version`.
+
+### Smoke test
+
+`scripts/smoke-test.sh` now reports PASS/WARN/FAIL per check, checks
+`Content-Type` and validates JSON (not just HTTP status), verifies the
+SQL-injection guard returns `400` rather than `500`/HTML, and detects the
+wrong-service/stale-image HTML symptom described above. Exits non-zero
+only on FAIL (warnings don't fail the run). `scripts/sample.csv` is a data
+fixture consumed by this script as ingest input — it is not itself
+executable.
+
+### Backups
+
+Every run of `patch-fb-content-api.sh` writes a full timestamped snapshot
+to `_backup/YYYYMMDD_HHMMSS/` before changing anything (tracked files
+about to be touched, `git status`/`diff`/`diff --cached`/`log -n 10`, and
+an environment summary — no `.env` contents, no secrets). The script never
+deletes `_backup/`. If patching would conflict with uncommitted local
+changes to a file it needs to touch, it stops before touching that file
+and tells you which file and why.
+

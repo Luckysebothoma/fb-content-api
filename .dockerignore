@@ -1,0 +1,11 @@
+# PATCH-MARK:phase2-dockerignore:v1
+node_modules
+npm-debug.log
+.git
+.gitignore
+_backup
+_backup/**
+*.log
+.env
+.env.local
+
