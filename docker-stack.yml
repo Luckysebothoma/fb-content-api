@@ -25,6 +25,5 @@ networks:
     external: true
 
 volumes:
-  pg_data:
-  redis_data:
   inbox_data:
+    external: true
