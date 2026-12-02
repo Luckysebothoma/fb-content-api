@@ -2,7 +2,7 @@ version: "3.9"
 
 services:
   api:
-    image: 192.168.0.140:5000/fb-content-intel-api:latest
+    image: 192.168.1.101:5000/fb-content-intel-api:latest
     env_file: .env
     ports:
       - "4500:4500"
